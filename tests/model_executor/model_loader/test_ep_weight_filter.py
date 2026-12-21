@@ -12,6 +12,7 @@ import torch
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
+    get_layer_expert_ids,
     parse_expert_id,
     should_skip_weight,
 )
@@ -333,6 +334,107 @@ class TestShouldSkipWeight:
         assert not should_skip_weight(
             "model.layers.0.mlp.experts.gate_proj.weight", self.local_ids
         )
+
+
+class TestLayerExpertFilter:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "model.layers.12.mlp.experts.1.gate_proj.weight_scale",
+            "model.layers.12.mlp.experts.1.gate_proj.bias",
+            "model.layers.12.mlp.shared_experts.gate_proj.weight",
+            "model.layers.12.mlp.experts.down_proj.weight",
+            "model.layers.12.self_attn.q_proj.weight",
+            "model.layers.13.mlp.experts.1.gate_proj.weight",
+            "draft.model.layers.12.mlp.experts.1.gate_proj.weight",
+            "model.layers.12.mtp_block.mlp.experts.1.gate_proj.weight",
+            "mlp.experts.1.gate_proj.weight",
+        ],
+    )
+    def test_keep_unmapped_weights_and_metadata(self, name):
+        assert not should_skip_weight(name, {12: {0}})
+
+    def test_layer_with_no_local_experts(self):
+        name = "model.language_model.layers.12.mlp.experts.1.up_proj.weight_packed"
+        assert should_skip_weight(name, {12: set()})
+        assert not should_skip_weight(name, {})
+
+    def test_optional_placement(self):
+        class Model(torch.nn.Module):
+            def get_local_expert_ids_by_layer(self):
+                return None
+
+        assert get_layer_expert_ids(Model(), num_experts=4) is None
+
+    @pytest.mark.parametrize("mapping", [{-1: {0}}, {1: {-1}}, {1: {4}}, {1: [1]}])
+    def test_invalid_layout(self, mapping):
+        class Model(torch.nn.Module):
+            def get_local_expert_ids_by_layer(self):
+                return mapping
+
+        with pytest.raises(ValueError, match="Invalid"):
+            get_layer_expert_ids(Model(), num_experts=4)
+
+    def test_per_layer_checkpoint_loading(self, tmp_path, default_vllm_config):
+        from safetensors.torch import save_file
+        from transformers import Qwen3MoeConfig
+
+        from vllm.config import ModelConfig
+        from vllm.config.load import LoadConfig
+        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+        # The same logical ID is local on one layer and remote on the other.
+        local = {2: {1}, 3: {0}}
+        tensors = {
+            f"model.layers.{layer}.mlp.experts.{expert}.up_proj.weight": (
+                torch.tensor([layer, expert])
+            )
+            for layer in local
+            for expert in range(2)
+        }
+        Qwen3MoeConfig(
+            architectures=["Qwen3MoeForCausalLM"], num_experts=2, num_experts_per_tok=1
+        ).save_pretrained(tmp_path)
+        save_file(tensors, tmp_path / "model.safetensors")
+
+        class Model(torch.nn.Module):
+            secondary_weights = [
+                DefaultModelLoader.Source(str(tmp_path), revision=None, prefix="draft.")
+            ]
+
+            def get_local_expert_ids_by_layer(self):
+                return local
+
+        model = Model()
+        config = ModelConfig(model=str(tmp_path))
+        parallel = default_vllm_config.parallel_config
+        parallel.enable_expert_parallel = True
+        parallel.tensor_parallel_size = 2
+        loader = DefaultModelLoader(LoadConfig())
+        loader._init_ep_weight_filter(model, config)
+        loaded = dict(loader.get_all_weights(config, model))
+        expected = {
+            "model.layers.2.mlp.experts.1.up_proj.weight",
+            "model.layers.3.mlp.experts.0.up_proj.weight",
+        }
+        assert loaded.keys() == expected | {"draft." + name for name in tensors}
+        for name, tensor in loaded.items():
+            assert torch.equal(tensor, tensors[name.removeprefix("draft.")])
+
+        # Reusing the loader must not leak the previous model's placement.
+        loader._init_ep_weight_filter(torch.nn.Module(), config)
+        assert loader.local_expert_ids is None
+        parallel.enable_eplb = True
+        loader._init_ep_weight_filter(model, config)
+        assert loader.local_expert_ids is None
+        parallel.enable_eplb = False
+        parallel.tensor_parallel_size = 1
+        loader._init_ep_weight_filter(model, config)
+        assert loader.local_expert_ids is None
+        parallel.tensor_parallel_size = 2
+        parallel.enable_expert_parallel = False
+        loader._init_ep_weight_filter(model, config)
+        assert loader.local_expert_ids is None
 
 
 # ---------------------------------------------------------------------------

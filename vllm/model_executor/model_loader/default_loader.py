@@ -21,8 +21,10 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
+    LocalExpertIds,
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
+    get_layer_expert_ids,
 )
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
@@ -91,7 +93,7 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        self.local_expert_ids: set[int] | None = None
+        self.local_expert_ids: LocalExpertIds | None = None
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
         self._encoder_only_weights_mapper: WeightsMapper | None = None
@@ -265,9 +267,13 @@ class DefaultModelLoader(BaseModelLoader):
         return hf_folder, hf_weights_files, use_safetensors, index_file
 
     def _get_weights_iterator(
-        self, source: Source
+        self, source: Source, *, secondary: bool = False
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
+        local_expert_ids = self.local_expert_ids
+        if secondary and isinstance(local_expert_ids, dict):
+            # Secondary checkpoints can reuse the primary layer numbers.
+            local_expert_ids = None
         extra_config = self.load_config.model_loader_extra_config
         hf_folder, hf_weights_files, use_safetensors, index_file = (
             self._prepare_weights(
@@ -322,7 +328,7 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator = instanttensor_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
-                    local_expert_ids=self.local_expert_ids,
+                    local_expert_ids=local_expert_ids,
                     load_engram_on_cpu=bool(
                         engram_config and engram_config.cpu_offload
                     ),
@@ -344,7 +350,7 @@ class DefaultModelLoader(BaseModelLoader):
                         hf_weights_files,
                         self.load_config.use_tqdm_on_load,
                         self.load_config.safetensors_load_strategy,
-                        local_expert_ids=self.local_expert_ids,
+                        local_expert_ids=local_expert_ids,
                         safetensors_prefetch_num_threads=(
                             self.load_config.safetensors_prefetch_num_threads
                         ),
@@ -397,7 +403,7 @@ class DefaultModelLoader(BaseModelLoader):
             getattr(model, "secondary_weights", ()),
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, secondary=True)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
@@ -445,11 +451,9 @@ class DefaultModelLoader(BaseModelLoader):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
 
-        if not (
-            model_config.is_moe
-            and parallel_config.enable_expert_parallel
-            and parallel_config.enable_ep_weight_filter
-        ):
+        # A loader can be reused for a model with a different layout.
+        self.local_expert_ids = None
+        if not (model_config.is_moe and parallel_config.enable_expert_parallel):
             return
 
         num_experts = model_config.get_num_experts()
@@ -459,19 +463,35 @@ class DefaultModelLoader(BaseModelLoader):
         # EP size/rank computation mirrors FusedMoEParallelConfig.make():
         #   ep_size = dp_size * pcp_size * tp_size (flattened)
         #   ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
+        dp_size = parallel_config.data_parallel_size
+        tp_size = parallel_config.tensor_parallel_size
+        pcp_size = parallel_config.prefill_context_parallel_size
+        ep_size = dp_size * pcp_size * tp_size
+
+        # A static, model-defined placement supersedes the uniform shard.
+        # The model uses the same layout for weight assignment and routing.
+        if ep_size > 1 and not parallel_config.enable_eplb:
+            by_layer = get_layer_expert_ids(model, num_experts)
+            if by_layer is not None:
+                self.local_expert_ids = by_layer
+                logger.info_once(
+                    "EP weight filter: ep_size=%d, model placement for %d layers",
+                    ep_size,
+                    len(by_layer),
+                )
+                return
+        if not parallel_config.enable_ep_weight_filter:
+            return
+
         from vllm.distributed import (
             get_dp_group,
             get_pcp_group,
             get_tensor_model_parallel_rank,
         )
 
-        dp_size = parallel_config.data_parallel_size
-        tp_size = parallel_config.tensor_parallel_size
-        pcp_size = parallel_config.prefill_context_parallel_size
         dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
         tp_rank = get_tensor_model_parallel_rank() if tp_size > 1 else 0
         pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
-        ep_size = dp_size * pcp_size * tp_size
         ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
 
         if parallel_config.enable_eplb:
