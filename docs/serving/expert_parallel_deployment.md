@@ -104,6 +104,10 @@ For example, this rank reads expert 1 in layer 2 and skips it in layer 3.
 The model must use the same placement when assigning weights and routing tokens.
 All ranks should provide a mapping when this mode is active.
 
+For PT checkpoints and multithreaded PT or safetensors loading, the loader
+reads each whole shard and then filters the tensors it passes to the model.
+These modes do not reduce disk reads or peak memory for a single shard.
+
 The mapping takes precedence over the uniform shard, even when
 `--enable-ep-weight-filter` is unset. Returning `None` restores the usual flag
 behavior. An empty set skips all routed expert weights in that layer.

@@ -375,7 +375,11 @@ class TestLayerExpertFilter:
         with pytest.raises(ValueError, match="Invalid"):
             get_layer_expert_ids(Model(), num_experts=4)
 
-    def test_per_layer_checkpoint_loading(self, tmp_path, default_vllm_config):
+    @pytest.mark.parametrize("load_format", ["safetensors", "pt"])
+    @pytest.mark.parametrize("multithread", [False, True])
+    def test_per_layer_checkpoint_loading(
+        self, tmp_path, default_vllm_config, load_format, multithread
+    ):
         from safetensors.torch import save_file
         from transformers import Qwen3MoeConfig
 
@@ -395,7 +399,12 @@ class TestLayerExpertFilter:
         Qwen3MoeConfig(
             architectures=["Qwen3MoeForCausalLM"], num_experts=2, num_experts_per_tok=1
         ).save_pretrained(tmp_path)
-        save_file(tensors, tmp_path / "model.safetensors")
+        scale = "model.layers.2.mlp.experts.0.up_proj.weight_scale"
+        tensors[scale] = torch.tensor([1.0])
+        if load_format == "pt":
+            torch.save(tensors, tmp_path / "model.pt")
+        else:
+            save_file(tensors, tmp_path / "model.safetensors")
 
         class Model(torch.nn.Module):
             secondary_weights = [
@@ -410,10 +419,16 @@ class TestLayerExpertFilter:
         parallel = default_vllm_config.parallel_config
         parallel.enable_expert_parallel = True
         parallel.tensor_parallel_size = 2
-        loader = DefaultModelLoader(LoadConfig())
+        loader = DefaultModelLoader(
+            LoadConfig(
+                load_format=load_format,
+                model_loader_extra_config={"enable_multithread_load": multithread},
+            )
+        )
         loader._init_ep_weight_filter(model, config)
         loaded = dict(loader.get_all_weights(config, model))
         expected = {
+            scale,
             "model.layers.2.mlp.experts.1.up_proj.weight",
             "model.layers.3.mlp.experts.0.up_proj.weight",
         }

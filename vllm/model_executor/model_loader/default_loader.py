@@ -25,6 +25,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
     get_layer_expert_ids,
+    should_skip_weight,
 )
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
@@ -306,6 +307,7 @@ class DefaultModelLoader(BaseModelLoader):
             hf_weights_files = filter_safetensors_files_by_weight_name(
                 hf_weights_files, source.is_unused_weight
             )
+        filters_experts = False
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -325,6 +327,7 @@ class DefaultModelLoader(BaseModelLoader):
             elif self.load_config.load_format == "instanttensor":
                 vllm_config = get_current_vllm_config_or_none()
                 engram_config = vllm_config.engram_config if vllm_config else None
+                filters_experts = True
                 weights_iterator = instanttensor_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
@@ -346,6 +349,7 @@ class DefaultModelLoader(BaseModelLoader):
                         ),
                     )
                 else:
+                    filters_experts = True
                     weights_iterator = safetensors_weights_iterator(
                         hf_weights_files,
                         self.load_config.use_tqdm_on_load,
@@ -380,6 +384,14 @@ class DefaultModelLoader(BaseModelLoader):
 
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
+        # Whole-shard loaders (including PT and multithreaded loading)
+        # cannot skip the read. Apply layer ownership before adding the prefix.
+        if isinstance(local_expert_ids, dict) and not filters_experts:
+            weights_iterator = (
+                (name, tensor)
+                for name, tensor in weights_iterator
+                if not should_skip_weight(name, local_expert_ids)
+            )
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
