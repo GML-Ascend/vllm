@@ -82,6 +82,40 @@ For example, with `TP=2, DP=4` (8 GPUs total):
 !!! note "Key Difference from Data Parallel Deployment"
     Without `--enable-expert-parallel`, MoE layers would use tensor parallelism (forming a TP group of size `TP × DP`), similar to dense models. With EP enabled, expert layers switch to expert parallelism, which can provide better efficiency and locality for MoE models.
 
+### Loading expert weights
+
+With `--enable-ep-weight-filter`, the default loader can skip expert tensors
+outside this rank's shard. The standard safetensors iterator applies the
+filter before materializing each tensor. Eager loading still reads whole files.
+
+Some models assign different logical experts to the same rank in each layer.
+For static EP with more than one rank, a model can opt into this placement
+automatically by implementing the following method on the module passed to
+the default loader.
+
+```python
+def get_local_expert_ids_by_layer(self) -> dict[int, set[int]] | None:
+    return {2: {1, 3}, 3: {0, 2}}
+```
+
+The keys are layer numbers in the primary checkpoint, including any preceding
+dense layers. The values are the logical expert IDs needed by this rank.
+For example, this rank reads expert 1 in layer 2 and skips it in layer 3.
+The model must use the same placement when assigning weights and routing tokens.
+All ranks should provide a mapping when this mode is active.
+
+For PT checkpoints and multithreaded PT or safetensors loading, the loader
+reads each whole shard and then filters the tensors it passes to the model.
+These modes do not reduce disk reads or peak memory for a single shard.
+
+The mapping takes precedence over the uniform shard, even when
+`--enable-ep-weight-filter` is unset. Returning `None` restores the usual flag
+behavior. An empty set skips all routed expert weights in that layer.
+Omit a layer to keep all its weights. The filter recognizes individual decoder
+expert tensors such as `model.layers.2.mlp.experts.1.up_proj.weight` and
+`.weight_packed`. Shared experts, fused tensors, scales, other metadata and
+secondary checkpoints are preserved. EPLB continues to use its own placement.
+
 ### Example Command
 
 The following command serves a `DeepSeek-V3-0324` model with 1-way tensor parallel, 8-way (attention) data parallel, and 8-way expert parallel. The attention weights are replicated across all GPUs, while the expert weights are split across GPUs. It will work on a H200 (or H20) node with 8 GPUs. For H100, you can try to serve a smaller model or refer to the multi-node deployment section.
