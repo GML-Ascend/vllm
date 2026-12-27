@@ -10,11 +10,42 @@ majority of storage I/O for MoE models (experts typically account for
 
 import regex as re
 
+LocalExpertIds = set[int] | dict[int, set[int]]
+
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
 # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
 # (no numeric id) — those are intentionally left unfiltered so the full
 # tensor is loaded and sliced later by RoutedExperts.weight_loader.
 _EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
+
+# Restrict layer-specific filtering to decoder weights. A draft model in
+# the same checkpoint can reuse layer numbers under a different prefix.
+_LAYER_EXPERT_RE = re.compile(
+    r"(?:model\.)?(?:language_model\.(?:model\.)?)?layers\.(\d+)\."
+    r"(?:(?:mlp|block_sparse_moe)\.)?experts\.(\d+)\."
+)
+
+
+def get_layer_expert_ids(model: object, num_experts: int) -> dict[int, set[int]] | None:
+    """Snapshot the model's rank-local logical expert IDs by checkpoint layer."""
+    get_ids = getattr(model, "get_local_expert_ids_by_layer", None)
+    if get_ids is None:
+        return None
+    by_layer = get_ids()
+    if by_layer is None:
+        return None
+    if not isinstance(by_layer, dict):
+        raise ValueError("get_local_expert_ids_by_layer must return a dict or None")
+    result: dict[int, set[int]] = {}
+    for layer, ids in by_layer.items():
+        if type(layer) is not int or layer < 0:
+            raise ValueError(f"Invalid checkpoint layer index: {layer!r}")
+        if not isinstance(ids, set) or any(
+            type(e) is not int or not 0 <= e < num_experts for e in ids
+        ):
+            raise ValueError(f"Invalid local expert IDs for layer {layer}: {ids!r}")
+        result[layer] = ids.copy()
+    return result
 
 
 def parse_expert_id(weight_name: str) -> int | None:
@@ -101,19 +132,23 @@ def compute_eplb_local_expert_ids(
 
 def should_skip_weight(
     weight_name: str,
-    local_expert_ids: set[int] | None,
+    local_expert_ids: LocalExpertIds | None,
 ) -> bool:
     """Return ``True`` if *weight_name* is an expert weight that does not
     belong to the local rank and should be skipped during loading."""
     if local_expert_ids is None:
-        return False
-    eid = parse_expert_id(weight_name)
-    if eid is None:
-        # Not an expert weight (dense / shared-expert / embedding) → keep.
         return False
     # Only skip heavy weight tensors, never scale/metadata tensors.
     # Scale tensors are tiny and some backends need them from ALL experts
     # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
     if not weight_name.endswith((".weight", ".weight_packed")):
         return False
-    return eid not in local_expert_ids
+    if isinstance(local_expert_ids, dict):
+        match = _LAYER_EXPERT_RE.match(weight_name)
+        if match is None:
+            return False
+        # Unknown layers may belong to a separate draft or auxiliary model.
+        local = local_expert_ids.get(int(match[1]))
+        return local is not None and int(match[2]) not in local
+    eid = parse_expert_id(weight_name)
+    return eid is not None and eid not in local_expert_ids
